@@ -36,6 +36,9 @@
 (def OP_QUERY         0x0040)
 (def OP_DUMP          0x0050)
 (def OP_GET_RESTORABLE 0x0051)
+(def OP_STATE_KILL    0x0060)
+(def OP_COUNTER_RESET 0x0061)
+(def OP_QUERY_COUNTERS 0x0062)
 (def OP_SHUTDOWN      0x00FF)
 
 # Opcode → string name (for logging)
@@ -45,7 +48,9 @@
    OP_MAP_ADD "MAP_ADD" OP_MAP_DEL "MAP_DEL"
    OP_ELEMENT_ADD "ELEMENT_ADD" OP_ELEMENT_DEL "ELEMENT_DEL"
    OP_QUERY "QUERY" OP_DUMP "DUMP"
-   OP_GET_RESTORABLE "GET_RESTORABLE" OP_SHUTDOWN "SHUTDOWN"})
+   OP_GET_RESTORABLE "GET_RESTORABLE"
+   OP_STATE_KILL "STATE_KILL" OP_COUNTER_RESET "COUNTER_RESET"
+   OP_QUERY_COUNTERS "QUERY_COUNTERS" OP_SHUTDOWN "SHUTDOWN"})
 
 # --------------------------------------------------------------------------- #
 # Encoding / Decoding
@@ -91,16 +96,29 @@
 
 (defn read-header
   "Read TLV header from a stream/pipe. Returns decoded header or nil."
-  [stream]
-  (def buf (ev/read stream 8))
-  (when buf (decode-header buf)))
+  [stream &opt is-file]
+  (var buf nil)
+  (if is-file
+    (do
+      (def b (file/read stream 8))
+      (if (and b (= (length b) 8))
+        (set buf b)))
+    (do
+      (def b (ev/read stream 8))
+      (if (and b (= (length b) 8))
+        (set buf b))))
+  (when buf
+    (decode-header buf)))
 
 (defn read-payload
   "Read TLV payload from a stream given decoded header."
-  [stream header]
-  (when (and header (> (header :length) 0))
-    (def payload (ev/read stream (header :length)))
-    (when payload (parse payload))))
+  [stream header &opt is-file]
+  (if (> (header :length) 0)
+    (let [payload (if is-file
+                    (file/read stream (header :length))
+                    (ev/read stream (header :length)))]
+      (if payload (parse payload) nil))
+    @{}))
 
 # --------------------------------------------------------------------------- #
 # Routing table: opcode → target worker
@@ -117,6 +135,9 @@
    OP_MAP_ADD WORKER_FW
    OP_MAP_DEL WORKER_FW
    OP_DUMP WORKER_FW
+   OP_STATE_KILL WORKER_FW
+   OP_COUNTER_RESET WORKER_FW
+   OP_QUERY_COUNTERS WORKER_FW
    OP_ELEMENT_ADD WORKER_DB
    OP_ELEMENT_DEL WORKER_DB
    OP_QUERY WORKER_DB

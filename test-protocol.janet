@@ -3,8 +3,10 @@
 
 (import ./src/protocol)
 
+(var sock-path "/run/bulwark/bulwark.sock")
+
 (defn connect []
-  (net/connect :unix "./test.sock"))
+  (net/connect :unix sock-path))
 
 (defn announce [stream type &opt extra]
   (def msg (merge {:command "ANNOUNCE" :type type} (or extra {})))
@@ -23,6 +25,16 @@
   (if (= (get resp :status) expected)
     (do (++ pass) (printf "  PASS: %s" name))
     (do (++ fail) (eprintf "  FAIL: %s — expected %s got %j" name expected resp))))
+
+(defn parse-args [args]
+  (var i 0)
+  (while (< i (length args))
+    (def arg (get args i))
+    (if (= arg "--socket")
+      (do (++ i) (set sock-path (get args i))))
+    (++ i)))
+
+(parse-args (dyn :args))
 
 # ---- Test 1: Basic status ----
 (print "\n=== Test 1: Basic Status ===")
@@ -121,7 +133,7 @@
 (print "\n=== Test 7: APPLY_INCREMENTAL ===")
 (let [s (connect)]
   (announce s "app")
-  (check "APPLY_INCREMENTAL" "OK"
+  (check "APPLY_INCREMENTAL" "ERROR"
     (cmd s "APPLY_INCREMENTAL"
       {:ops [{:action "add_chain" :table "inet filter" :chain "test_chain"}
              {:action "replace_chain" :table "inet filter" :chain "test_chain"

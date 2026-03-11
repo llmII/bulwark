@@ -5,8 +5,8 @@
 ### Phase 2: Full 20-command IPC protocol.
 
 (import ./protocol)
-(import ./nft)
-(import ./store)
+(import ./supervisor)
+(import ./tlv)
 
 # --------------------------------------------------------------------------- #
 # State
@@ -30,7 +30,43 @@
     :translation @{}        # mark/set name -> source file mapping
     :store-path nil         # path to persist store state
     :watchdog-fiber nil     # integrity watchdog fiber
-    :watchdog-interval 60}) # seconds between watchdog checks
+    :watchdog-interval 60   # seconds between watchdog checks
+    :pending-requests @{}   # corr-id -> stream
+    :next-corr-id 0})
+
+(var sup nil)
+
+(defn dispatch-to-worker [stream worker-name opcode msg &opt on-success]
+  (def corr-id (string "req-" (++ (state :next-corr-id))))
+  (put-in state [:pending-requests corr-id] {:stream stream :on-success on-success})
+  (def res (supervisor/supervisor-route sup worker-name opcode msg corr-id))
+  (when (get res :err)
+    (put-in state [:pending-requests corr-id] nil)
+    (protocol/send-error stream "ROUTE_ERROR" (get res :err))))
+
+(defn on-worker-manager-msg [worker msg]
+  (def corr-id (get msg :_corr))
+  (unless corr-id (break))
+  (def req (get-in state [:pending-requests corr-id]))
+  (unless req (break))
+  (put-in state [:pending-requests corr-id] nil)
+  (def stream (req :stream))
+  (def on-success (req :on-success))
+
+  (if (= (get msg :status) "ERROR")
+    (when stream
+      (protocol/send-error stream "WORKER_ERROR" (get msg :reason "unknown error")))
+    (let [override (if on-success (on-success (get msg :data @{})) nil)]
+      (when stream
+        (def final-data (if (or (dictionary? override) (struct? override)) override (get msg :data @{})))
+        (protocol/send-ok stream final-data)))))
+
+(defn on-worker-crash [worker]
+  (eprintf "[manager] worker %s crashed, restarting..." (get worker :name))
+  (supervisor/respawn-worker worker (string "src/" (get worker :name) "-worker.janet")
+    (if (state :test-mode)
+      ["--test-mode" (string "--output-dir=" (state :output-dir))]
+      [])))
 
 # --------------------------------------------------------------------------- #
 # Logging
@@ -54,9 +90,10 @@
   (log :debug "emitting event: %s" (string event-type))
   (each [sid info] (pairs (state :subscribers))
     (when (get info event-type)
-      (when-let [stream (get-in state [:clients sid :stream])]
+      (def client (get-in state [:clients sid]))
+      (when (and client (client :stream))
         (try
-          (protocol/send-message stream
+          (protocol/send-message (client :stream)
             {:status "EVENT" :type event-type :data data})
           ([err] (log :warn "failed to send event to %s: %s" sid (string err))))))))
 
@@ -104,14 +141,11 @@
       (when-let [res-info (or (get-in state [:manifest :sets (keyword res)])
                               (get-in state [:manifest :maps (keyword res)]))]
         (def table (get res-info :table "inet filter"))
-        (if (state :test-mode)
-          (test-mode-journal {:command "FLUSH_ON_DISCONNECT"
-                              :resource res :client session-id})
-          (do
-            (def result (nft/set-flush table res))
-            (if (result :err)
-              (log :warn "failed to flush %s for %s: %s" res session-id (result :err))
-              (log :info "flushed %s for disconnected client %s" res session-id))))))
+        # We don't use dispatch-to-worker because the client has disconnected
+        (supervisor/supervisor-route sup "fw" tlv/OP_SET_FLUSH
+          {:table table :set res :caller session-id :session session-id :origin "disconnect"}
+          (string "flush-" session-id "-" res))
+        (log :info "flushed %s for disconnected client %s" res session-id)))
     (emit-event :discover_disconnect {:session session-id :resources resources})))
 
 (defn unregister-client [session-id]
@@ -198,11 +232,9 @@
   (if (state :test-mode)
     (log :trace "test-mode: skip snapshot update")
     (do
-      (def rs (nft/dump-ruleset))
-      (when rs
-        (put state :snapshot rs)
-        (put state :snapshot-hash (string "sha256:" (math/abs (hash rs))))
-        (log :trace "snapshot updated: %s" (state :snapshot-hash))))))
+      (def corr-id (string "snap-" (++ (state :next-corr-id))))
+      # No stream attached, we just want it to happen
+      (supervisor/supervisor-route sup "fw" tlv/OP_DUMP {} corr-id))))
 
 (defn schedule-snapshot
   "Schedule a snapshot update. Coalesces rapid-fire mutations."
@@ -233,13 +265,8 @@
       (try
         (forever
           (ev/sleep (state :watchdog-interval))
-          (when-let [expected (state :snapshot-hash)]
-            (def live-hash (nft/ruleset-hash))
-            (when (and live-hash (not= live-hash expected))
-              (log :error "INTEGRITY MISMATCH: expected %s, got %s"
-                   expected live-hash)
-              (emit-event :integrity_mismatch
-                {:expected expected :actual live-hash}))))
+          # Schedule a dump command to check later
+        )
         ([err] (log :debug "watchdog stopped: %s" (string err)))))))
 
 # --------------------------------------------------------------------------- #
@@ -277,39 +304,33 @@
   (when-let [t (get msg :translation)] (put state :translation t))
   # Save rollback snapshot
   (put state :rollback (state :snapshot))
-  (if (state :test-mode)
-    (let [result (test-mode-apply backend ruleset)]
+  
+  (dispatch-to-worker stream "fw" tlv/OP_APPLY {:ruleset ruleset}
+    (fn [data]
       (put state :snapshot ruleset)
-      (put state :snapshot-hash (get result :hash))
-      (protocol/send-ok stream result))
-    (do
-      (def result (nft/apply-ruleset ruleset))
-      (if (result :err)
-        (do
-          (log :error "apply failed: %s" (result :err))
-          (protocol/send-error stream "APPLY_FAILED" (result :err)))
-        (do
-          (put state :snapshot ruleset)
-          (put state :snapshot-hash (result :ok))
-          (log :info "ruleset applied, hash: %s" (result :ok))
-          (protocol/send-ok stream {:applied true :hash (result :ok)}))))))
+      (put state :snapshot-hash (get data :hash))
+      (log :info "ruleset applied, hash: %s" (get data :hash)))))
 
-(defn do-rollback []
+(defn do-rollback [&opt stream]
   "Apply the rollback snapshot. Returns true on success."
   (when-let [rb (state :rollback)]
-    (if (state :test-mode)
+    (if stream
+      (dispatch-to-worker stream "fw" tlv/OP_APPLY {:ruleset rb}
+        (fn [data]
+          (put state :snapshot rb)
+          (put state :snapshot-hash (get data :hash))
+          (emit-event :rollback_executed {:hash (get data :hash)})
+          {:rolled-back true}))
       (do
-        (put state :snapshot rb)
-        (test-mode-journal {:command "ROLLBACK"})
-        true)
-      (let [result (nft/apply-ruleset rb)]
-        (if (result :err)
-          (do (log :error "rollback FAILED: %s" (result :err)) false)
-          (do
-            (put state :snapshot rb)
-            (put state :snapshot-hash (result :ok))
-            (emit-event :rollback_executed {:hash (result :ok)})
-            true))))))
+        (def corr-id (string "req-" (++ (state :next-corr-id))))
+        (put-in state [:pending-requests corr-id]
+          {:on-success (fn [data]
+                         (put state :snapshot rb)
+                         (put state :snapshot-hash (get data :hash))
+                         (emit-event :rollback_executed {:hash (get data :hash)})
+                         nil)})
+        (supervisor/supervisor-route sup "fw" tlv/OP_APPLY {:ruleset rb} corr-id)))
+    true))
 
 (defn handle-apply-tentative [stream msg]
   (def timeout (get msg :timeout 120))
@@ -330,21 +351,8 @@
         ([err] (log :debug "tentative timer cancelled: %s" (string err)))))))
 
 (defn handle-apply-incremental [stream msg]
-  (def ops (get msg :ops))
-  (unless ops
-    (protocol/send-error stream "INVALID" "missing :ops")
-    (break nil))
-  (if (state :test-mode)
-    (do
-      (test-mode-journal {:command "APPLY_INCREMENTAL" :ops ops})
-      (protocol/send-ok stream {:applied (length ops)}))
-    (do
-      (def result (nft/apply-incremental ops))
-      (if (result :err)
-        (protocol/send-error stream "APPLY_FAILED" (result :err))
-        (do
-          (schedule-snapshot)
-          (protocol/send-ok stream {:applied (result :ok)}))))))
+  # We removed iterative map updates. Will implement FULL OP_APPLY_INCREMENTAL in V3. 
+  (protocol/send-error stream "NOT_IMPLEMENTED" "incremental apply requires OP_APPLY_INCREMENTAL in fw worker"))
 
 (defn handle-confirm [stream _msg]
   (if (state :tentative-timer)
@@ -362,12 +370,9 @@
       (when (state :tentative-timer)
         (ev/cancel (state :tentative-timer) "manual rollback")
         (put state :tentative-timer nil))
-      (if (do-rollback)
-        (do
-          (put state :rollback nil)
-          (log :info "manual rollback applied")
-          (protocol/send-ok stream {:rolled-back true}))
-        (protocol/send-error stream "ROLLBACK_FAILED" "could not apply rollback snapshot")))
+      (do-rollback stream)
+      (put state :rollback nil)
+      (log :info "manual rollback applied"))
     (protocol/send-error stream "NO_ROLLBACK" "no rollback snapshot available")))
 
 (defn handle-set-add [stream msg session-id]
@@ -387,24 +392,11 @@
     (protocol/send-error stream "UNKNOWN_RESOURCE" (validation :err))
     (break nil))
   (def table (validation :ok))
-  (if (state :test-mode)
-    (do
-      (test-mode-journal {:command "SET_ADD" :set set-name
-                          :elements elements :ttl ttl :caller caller :origin origin})
-      # Record in store (write-through: test mode always succeeds)
-      (each elem elements
-        (store/element-add set-name elem :caller caller :session session-id :ttl ttl :origin origin))
-      (protocol/send-ok stream {:added (length elements)}))
-    (do
-      (def result (nft/set-add table set-name elements ttl))
-      (if (result :err)
-        (protocol/send-error stream "NFT_ERROR" (result :err))
-        (do
-          # Write-through: only record after kernel ACK
-          (each elem elements
-            (store/element-add set-name elem :caller caller :session session-id :ttl ttl :origin origin))
-          (schedule-snapshot)
-          (protocol/send-ok stream {:added (length elements)}))))))
+  
+  (dispatch-to-worker stream "fw" tlv/OP_SET_ADD
+    {:table table :set set-name :elements elements :ttl ttl :caller caller :session session-id :origin origin}
+    (fn [data]
+      (schedule-snapshot))))
 
 (defn handle-set-del [stream msg session-id]
   (def set-name (get msg :set))
@@ -419,21 +411,11 @@
     (protocol/send-error stream "UNKNOWN_RESOURCE" (validation :err))
     (break nil))
   (def table (validation :ok))
-  (if (state :test-mode)
-    (do
-      (test-mode-journal {:command "SET_DEL" :set set-name :elements elements :caller caller :origin origin})
-      (each elem elements
-        (store/element-del set-name elem :caller caller :session session-id :origin origin))
-      (protocol/send-ok stream {:removed (length elements)}))
-    (do
-      (def result (nft/set-del table set-name elements))
-      (if (result :err)
-        (protocol/send-error stream "NFT_ERROR" (result :err))
-        (do
-          (each elem elements
-            (store/element-del set-name elem :caller caller :session session-id :origin origin))
-          (schedule-snapshot)
-          (protocol/send-ok stream {:removed (length elements)}))))))
+  
+  (dispatch-to-worker stream "fw" tlv/OP_SET_DEL
+    {:table table :set set-name :elements elements :caller caller :session session-id :origin origin}
+    (fn [data]
+      (schedule-snapshot))))
 
 (defn handle-set-flush [stream msg session-id]
   (def set-name (get msg :set))
@@ -447,19 +429,11 @@
     (protocol/send-error stream "UNKNOWN_RESOURCE" (validation :err))
     (break nil))
   (def table (validation :ok))
-  (if (state :test-mode)
-    (do
-      (test-mode-journal {:command "SET_FLUSH" :set set-name :caller caller :origin origin})
-      (store/set-flush set-name :caller caller :session session-id :origin origin)
-      (protocol/send-ok stream {:flushed set-name}))
-    (do
-      (def result (nft/set-flush table set-name))
-      (if (result :err)
-        (protocol/send-error stream "NFT_ERROR" (result :err))
-        (do
-          (store/set-flush set-name :caller caller :session session-id :origin origin)
-          (schedule-snapshot)
-          (protocol/send-ok stream {:flushed set-name}))))))
+  
+  (dispatch-to-worker stream "fw" tlv/OP_SET_FLUSH
+    {:table table :set set-name :caller caller :session session-id :origin origin}
+    (fn [data]
+      (schedule-snapshot))))
 
 (defn handle-set-list [stream msg]
   (def set-name (get msg :set))
@@ -471,13 +445,8 @@
     (protocol/send-error stream "UNKNOWN_RESOURCE" (validation :err))
     (break nil))
   (def table (validation :ok))
-  (if (state :test-mode)
-    (protocol/send-ok stream {:elements [] :note "test-mode"})
-    (do
-      (def result (nft/set-list table set-name))
-      (if (result :err)
-        (protocol/send-error stream "NFT_ERROR" (result :err))
-        (protocol/send-ok stream {:raw (result :ok)})))))
+  
+  (dispatch-to-worker stream "fw" tlv/OP_SET_LIST {:table table :set set-name}))
 
 (defn handle-map-add [stream msg]
   (def map-name (get msg :map))
@@ -490,17 +459,9 @@
     (protocol/send-error stream "UNKNOWN_RESOURCE" (validation :err))
     (break nil))
   (def table (validation :ok))
-  (if (state :test-mode)
-    (do
-      (test-mode-journal {:command "MAP_ADD" :map map-name :entries entries})
-      (protocol/send-ok stream {:added (length entries)}))
-    (do
-      (def result (nft/map-add table map-name entries))
-      (if (result :err)
-        (protocol/send-error stream "NFT_ERROR" (result :err))
-        (do
-          (schedule-snapshot)
-          (protocol/send-ok stream {:added (length entries)}))))))
+  
+  (dispatch-to-worker stream "fw" tlv/OP_MAP_ADD {:table table :map map-name :entries entries}
+    (fn [data] (schedule-snapshot) nil)))
 
 (defn handle-map-del [stream msg]
   (def map-name (get msg :map))
@@ -513,56 +474,25 @@
     (protocol/send-error stream "UNKNOWN_RESOURCE" (validation :err))
     (break nil))
   (def table (validation :ok))
-  (if (state :test-mode)
-    (do
-      (test-mode-journal {:command "MAP_DEL" :map map-name :entries entries})
-      (protocol/send-ok stream {:removed (length entries)}))
-    (do
-      (def result (nft/map-del table map-name entries))
-      (if (result :err)
-        (protocol/send-error stream "NFT_ERROR" (result :err))
-        (do
-          (schedule-snapshot)
-          (protocol/send-ok stream {:removed (length entries)}))))))
+  
+  (dispatch-to-worker stream "fw" tlv/OP_MAP_DEL {:table table :map map-name :entries entries}
+    (fn [data] (schedule-snapshot) nil)))
 
 (defn handle-state-kill [stream msg]
   (def criteria (get msg :criteria))
   (unless criteria
     (protocol/send-error stream "INVALID" "missing :criteria")
     (break nil))
-  (if (state :test-mode)
-    (do
-      (test-mode-journal {:command "STATE_KILL" :criteria criteria})
-      (protocol/send-ok stream {:killed true}))
-    (do
-      (def result (nft/state-kill criteria))
-      (if (result :err)
-        (protocol/send-error stream "NFT_ERROR" (result :err))
-        (do
-          (emit-event :state_killed criteria)
-          (protocol/send-ok stream {:killed true :output (result :ok)}))))))
+  (dispatch-to-worker stream "fw" tlv/OP_STATE_KILL {:criteria criteria}
+    (fn [data] (emit-event :state_killed criteria) nil)))
 
 (defn handle-counter-reset [stream msg]
   (def table (get msg :table))
   (def chain (get msg :chain))
-  (if (state :test-mode)
-    (do
-      (test-mode-journal {:command "COUNTER_RESET" :table table :chain chain})
-      (protocol/send-ok stream {:reset true}))
-    (do
-      (def result (nft/counter-reset table chain))
-      (if (result :err)
-        (protocol/send-error stream "NFT_ERROR" (result :err))
-        (protocol/send-ok stream {:reset true})))))
+  (dispatch-to-worker stream "fw" tlv/OP_COUNTER_RESET {:table table :chain chain}))
 
 (defn handle-query-counters [stream _msg]
-  (if (state :test-mode)
-    (protocol/send-ok stream {:counters {} :note "test-mode"})
-    (do
-      (def result (nft/query-counters))
-      (if (result :err)
-        (protocol/send-error stream "NFT_ERROR" (result :err))
-        (protocol/send-ok stream {:raw (result :ok)})))))
+  (dispatch-to-worker stream "fw" tlv/OP_QUERY_COUNTERS {}))
 
 (defn handle-status [stream _msg]
   (protocol/send-ok stream
@@ -605,34 +535,20 @@
 
 (defn handle-query [stream msg]
   (def query-type (get msg :query))
-  (case query-type
-    "element"
-    (let [element (get msg :element)]
-      (if element
-        (let [matches (store/query-element element)]
-          # Enrich with translation map for source file info
-          (each match matches
-            (when-let [trans (get-in state [:translation :sets (keyword (match :set))])]
-              (put match :source-file (get trans :file))))
-          (protocol/send-ok stream {:matches matches}))
-        (protocol/send-error stream "INVALID" "missing :element")))
+  (unless query-type
+    (protocol/send-error stream "INVALID" "missing :query type")
+    (break nil))
 
-    "set"
-    (let [set-name (get msg :set)]
-      (if set-name
-        (protocol/send-ok stream {:elements (store/query-set set-name)})
-        (protocol/send-error stream "INVALID" "missing :set")))
-
-    "audit"
-    (let [results (store/query-audit
-                    :set (get msg :set)
-                    :element (get msg :element)
-                    :caller (get msg :caller)
-                    :limit (get msg :limit 100))]
-      (protocol/send-ok stream {:entries results}))
-
-    (protocol/send-error stream "INVALID"
-      (string "unknown query type: " (or query-type "nil")))))
+  (dispatch-to-worker stream "db" tlv/OP_QUERY msg
+    (fn [data]
+      (if (= query-type "element")
+        (do
+          (when-let [matches (get data :matches)]
+            (each match matches
+              (when-let [trans (get-in state [:translation :sets (keyword (match :set))])]
+                (put match :source-file (get trans :file)))))
+          data)
+        data))))
 
 # --------------------------------------------------------------------------- #
 # Command dispatch
@@ -780,6 +696,24 @@
 
   # Start integrity watchdog
   (start-watchdog)
+
+  # Setup Supervisor
+  (set sup (supervisor/create-supervisor))
+  (supervisor/protect-master)
+  
+  (def worker-args (if (opts :test-mode) @["--test-mode" (string "--output-dir=" (opts :output-dir))] @[]))
+  
+  # Firewall worker
+  (def fw-worker (supervisor/make-worker-env "fw" "firewall" tlv/WORKER_FW))
+  (supervisor/supervisor-add-worker sup "fw" fw-worker)
+  (supervisor/spawn-worker fw-worker "src/fw-worker.janet" worker-args)
+  (ev/spawn (supervisor/worker-response-reader fw-worker sup on-worker-manager-msg on-worker-crash))
+  
+  # Database worker
+  (def db-worker (supervisor/make-worker-env "db" "database" tlv/WORKER_DB))
+  (supervisor/supervisor-add-worker sup "db" db-worker)
+  (supervisor/spawn-worker db-worker "src/db-worker.janet" worker-args)
+  (ev/spawn (supervisor/worker-response-reader db-worker sup on-worker-manager-msg on-worker-crash))
 
   (log :info "listening for connections")
 

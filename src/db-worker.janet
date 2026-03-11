@@ -15,15 +15,18 @@
 # Pipe IPC
 # --------------------------------------------------------------------------- #
 
-(defn respond [target opcode msg]
-  (def encoded (tlv/encode-message target opcode msg))
-  (ev/write stdout encoded))
+(defn respond [target opcode data]
+  (def encoded-msg (tlv/encode-message target opcode data))
+  (file/write stdout encoded-msg)
+  (file/flush stdout))
 
 # --------------------------------------------------------------------------- #
 # Periodic persistence
 # --------------------------------------------------------------------------- #
 
-(var store-path nil)
+(var test-mode false)
+(var output-dir "/tmp")
+(var store-path "/var/lib/bulwark/store.jdn")
 (var save-pending false)
 
 (defn schedule-save []
@@ -107,6 +110,9 @@
 (defn main [& args]
   # Parse args
   (each arg args
+    (when (= arg "--test-mode") (set test-mode true))
+    (when (string/has-prefix? "--output-dir=" arg)
+      (set output-dir (string/slice arg 13)))
     (when (string/has-prefix? "--store-path=" arg)
       (set store-path (string/slice arg 14))))
 
@@ -121,22 +127,18 @@
 
   # Read commands from stdin
   (forever
-    (def header (tlv/read-header stdin))
+    (def header (tlv/read-header stdin true))
     (unless header (break))
-    (def msg (tlv/read-payload stdin header))
+    (def msg (tlv/read-payload stdin header true))
     (unless msg (break))
 
     (case (header :opcode)
-      tlv/OP_ELEMENT_ADD     (handle-element-add msg)
-      tlv/OP_ELEMENT_DEL     (handle-element-del msg)
-      tlv/OP_SET_FLUSH       (handle-set-flush msg)
-      tlv/OP_QUERY           (handle-query msg)
-      tlv/OP_GET_RESTORABLE  (handle-get-restorable msg)
-      tlv/OP_SHUTDOWN
-      (do
-        (when store-path (store/save-state store-path))
-        (eprintf "[db-worker] shutdown (state saved)")
-        (break))
+      tlv/OP_ELEMENT_ADD (handle-element-add msg)
+      tlv/OP_ELEMENT_DEL (handle-element-del msg)
+      tlv/OP_SET_FLUSH (handle-set-flush msg)
+      tlv/OP_QUERY (handle-query msg)
+      tlv/OP_GET_RESTORABLE (handle-get-restorable msg)
+      tlv/OP_SHUTDOWN (do (eprintf "[db-worker] shutdown") (break))
       (respond tlv/WORKER_MANAGER (header :opcode) {:status "ERROR" :reason (string "unknown opcode: " (header :opcode))
                                                     :_corr (get msg :_corr)})))
 

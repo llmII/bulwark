@@ -36,25 +36,16 @@
 # --------------------------------------------------------------------------- #
 
 (defn spawn-worker
-  "Spawn a worker subprocess. Returns updated worker env.
-   The worker is a Janet script that reads commands from stdin
-   and writes responses to stdout, length-prefixed JDN."
+  "Spawn a worker subprocess. Returns updated worker env."
   [worker script-path &opt extra-args]
-  (def to-worker (os/pipe))    # master writes → worker reads (stdin)
-  (def from-worker (os/pipe))  # worker writes → master reads (stdout)
-
   (def args @["janet" script-path])
   (when extra-args (array/concat args extra-args))
+  (def proc (os/spawn args :p {:in :pipe :out :pipe}))
 
-  (def proc (os/spawn args :px
-              {:in (to-worker 0)    # worker reads from pipe[0]
-               :out (from-worker 1)} # worker writes to pipe[1]
-              ))
-
-  # Master side: write to pipe[1], read from pipe[0]
+  # Master side: ev/ pipes are returned in proc :in and :out slots
   (put worker :process proc)
-  (put worker :pipe-in (to-worker 1))   # master writes here
-  (put worker :pipe-out (from-worker 0)) # master reads here
+  (put worker :pipe-in (proc :in))   # master writes here
+  (put worker :pipe-out (proc :out)) # master reads here
   (put worker :alive true)
   worker)
 
@@ -131,11 +122,15 @@
         (on-crash worker)
         (break))
       
-      (def payload (ev/read (worker :pipe-out) (header :length)))
+      (def payload (if (> (header :length) 0)
+                     (ev/read (worker :pipe-out) (header :length))
+                     ""))
       (if (= (header :target) tlv/WORKER_MANAGER)
-        (on-manager-msg worker (parse payload))
+        (on-manager-msg worker (if (> (length payload) 0) (parse payload) @{}))
         (supervisor-forward sup header payload)))
-    ([err]
+    ([err fib]
+      (eprintf "[supervisor] reader fiber for worker %s crashed: %s\n%s" 
+               (worker :name) err (debug/stacktrace fib))
       (put worker :alive false)
       (on-crash worker))))
 
