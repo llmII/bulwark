@@ -12,6 +12,7 @@
 ###   └── db-worker  (store writer: audit log, element tracking)
 
 (import ./protocol)
+(import ./tlv)
 
 # --------------------------------------------------------------------------- #
 # Worker definition
@@ -19,50 +20,16 @@
 
 (defn make-worker-env
   "Create environment for a worker subprocess."
-  [name role]
+  [name role worker-id]
   @{:name name
     :role role
+    :worker-id worker-id
     :process nil         # os/spawn result
     :pipe-in nil         # pipe to send TO worker (master writes)
     :pipe-out nil        # pipe to read FROM worker (master reads)
     :alive false
     :restarts 0
     :last-crash nil})
-
-# --------------------------------------------------------------------------- #
-# Pipe-based IPC (length-prefixed JDN, same as socket protocol)
-# --------------------------------------------------------------------------- #
-
-(defn pipe-send
-  "Send a JDN message over a pipe (file handle).
-   Format: 4-byte big-endian length + JDN payload."
-  [pipe msg]
-  (def payload (string/format "%j" msg))
-  (def len (length payload))
-  (def header (buffer/new 4))
-  (buffer/push-byte header (band (brshift len 24) 0xFF))
-  (buffer/push-byte header (band (brshift len 16) 0xFF))
-  (buffer/push-byte header (band (brshift len 8) 0xFF))
-  (buffer/push-byte header (band len 0xFF))
-  (ev/write pipe header)
-  (ev/write pipe payload))
-
-(defn pipe-recv
-  "Read a JDN message from a pipe. Returns parsed struct or nil on EOF."
-  [pipe]
-  (def header (ev/read pipe 4))
-  (when (or (nil? header) (< (length header) 4))
-    (break nil))
-  (def len (bor (blshift (get header 0) 24)
-                (blshift (get header 1) 16)
-                (blshift (get header 2) 8)
-                (get header 3)))
-  (when (or (<= len 0) (> len 4194304))  # 4MB max
-    (break nil))
-  (def payload (ev/read pipe len))
-  (when (or (nil? payload) (< (length payload) len))
-    (break nil))
-  (parse payload))
 
 # --------------------------------------------------------------------------- #
 # Worker process lifecycle
@@ -97,8 +64,9 @@
   (when (worker :alive)
     (try
       (do
-        # Send shutdown command
-        (pipe-send (worker :pipe-in) {:command "SHUTDOWN"})
+        # Send shutdown command (to target worker)
+        (def encoded (tlv/encode-message (worker :worker-id) tlv/OP_SHUTDOWN {}))
+        (ev/write (worker :pipe-in) encoded)
         # Wait briefly for graceful exit
         (os/proc-wait (worker :process))
         (put worker :alive false))
@@ -115,45 +83,65 @@
   (spawn-worker worker script-path extra-args))
 
 # --------------------------------------------------------------------------- #
-# Response reader — runs in its own fiber per worker
-# --------------------------------------------------------------------------- #
-
-(defn worker-response-reader
-  "Fiber that reads responses from a worker and dispatches them.
-   Calls `on-response` for each message, `on-crash` when pipe closes."
-  [worker on-response on-crash]
-  (try
-    (forever
-      (def msg (pipe-recv (worker :pipe-out)))
-      (unless msg
-        # EOF — worker died
-        (put worker :alive false)
-        (on-crash worker)
-        (break))
-      (on-response worker msg))
-    ([err]
-      (put worker :alive false)
-      (on-crash worker))))
-
-# --------------------------------------------------------------------------- #
 # Supervisor — manages worker pool
 # --------------------------------------------------------------------------- #
 
 (defn create-supervisor
   "Create a supervisor that manages named workers."
   []
-  @{:workers @{}
+  @{:workers @{}               # name -> worker
+    :workers-by-id @{}         # id -> worker
     :pending-responses @{}  # correlation-id -> {:stream :command}
     :next-corr-id 0})
 
 (defn supervisor-add-worker
   "Add a worker to the supervisor."
   [sup name worker]
-  (put-in sup [:workers name] worker))
+  (put-in sup [:workers name] worker)
+  (put-in sup [:workers-by-id (worker :worker-id)] worker))
+
+(defn supervisor-forward
+  "Zero-parse forward of a TLV payload to a worker by ID."
+  [sup header payload-bytes]
+  (def target-id (header :target))
+  (def target-worker (get-in sup [:workers-by-id target-id]))
+  (if (and target-worker (target-worker :alive))
+    (try
+      (do
+        (ev/write (target-worker :pipe-in) (tlv/encode-header target-id (header :opcode) (length payload-bytes)))
+        (ev/write (target-worker :pipe-in) payload-bytes)
+        {:ok true})
+      ([err] {:err (string "failed to forward to worker " target-id ": " err)}))
+    {:err (string "worker " target-id " not alive or unknown")}))
+
+# --------------------------------------------------------------------------- #
+# Response reader — runs in its own fiber per worker
+# --------------------------------------------------------------------------- #
+
+(defn worker-response-reader
+  "Fiber that reads responses from a worker and dispatches them.
+   Calls `on-manager-msg` for manager-bound messages, routes others to workers."
+  [worker sup on-manager-msg on-crash]
+  (try
+    (forever
+      (def header (tlv/read-header (worker :pipe-out)))
+      (unless header
+        # EOF — worker died
+        (put worker :alive false)
+        (on-crash worker)
+        (break))
+      
+      (def payload (ev/read (worker :pipe-out) (header :length)))
+      (if (= (header :target) tlv/WORKER_MANAGER)
+        (on-manager-msg worker (parse payload))
+        (supervisor-forward sup header payload)))
+    ([err]
+      (put worker :alive false)
+      (on-crash worker))))
 
 (defn supervisor-route
-  "Route a command to the appropriate worker."
-  [sup worker-name msg &opt corr-id]
+  "Route a parsed command to the appropriate worker from manager."
+  [sup worker-name opcode msg &opt corr-id]
   (def worker (get-in sup [:workers worker-name]))
   (unless (and worker (worker :alive))
     (break {:err (string "worker " worker-name " not available")}))
@@ -161,18 +149,20 @@
   (when corr-id (put send-msg :_corr corr-id))
   (try
     (do
-      (pipe-send (worker :pipe-in) send-msg)
+      (def encoded (tlv/encode-message (worker :worker-id) opcode send-msg))
+      (ev/write (worker :pipe-in) encoded)
       {:ok true})
     ([err]
       {:err (string "failed to send to " worker-name ": " err)})))
 
 (defn supervisor-broadcast
-  "Send a message to all alive workers."
-  [sup msg]
+  "Send a parsed message to all alive workers."
+  [sup opcode msg]
   (each [name worker] (pairs (sup :workers))
     (when (worker :alive)
       (try
-        (pipe-send (worker :pipe-in) msg)
+        (let [encoded (tlv/encode-message (worker :worker-id) opcode msg)]
+          (ev/write (worker :pipe-in) encoded))
         ([_] nil)))))
 
 # --------------------------------------------------------------------------- #

@@ -9,36 +9,15 @@
 ### keeps defending.
 
 (import ./store)
+(import ./tlv)
 
 # --------------------------------------------------------------------------- #
-# Pipe IPC (same format as supervisor.janet / fw-worker.janet)
+# Pipe IPC
 # --------------------------------------------------------------------------- #
 
-(defn pipe-send [pipe msg]
-  (def payload (string/format "%j" msg))
-  (def len (length payload))
-  (def header (buffer/new 4))
-  (buffer/push-byte header (band (brshift len 24) 0xFF))
-  (buffer/push-byte header (band (brshift len 16) 0xFF))
-  (buffer/push-byte header (band (brshift len 8) 0xFF))
-  (buffer/push-byte header (band len 0xFF))
-  (ev/write pipe header)
-  (ev/write pipe payload))
-
-(defn pipe-recv [pipe]
-  (def header (ev/read pipe 4))
-  (when (or (nil? header) (< (length header) 4)) (break nil))
-  (def len (bor (blshift (get header 0) 24)
-                (blshift (get header 1) 16)
-                (blshift (get header 2) 8)
-                (get header 3)))
-  (when (or (<= len 0) (> len 4194304)) (break nil))
-  (def payload (ev/read pipe len))
-  (when (or (nil? payload) (< (length payload) len)) (break nil))
-  (parse payload))
-
-(defn respond [msg]
-  (pipe-send stdout msg))
+(defn respond [target opcode msg]
+  (def encoded (tlv/encode-message target opcode msg))
+  (ev/write stdout encoded))
 
 # --------------------------------------------------------------------------- #
 # Periodic persistence
@@ -71,7 +50,7 @@
   (def ttl (get msg :ttl))
   (store/element-add set-name element :caller caller :session session :ttl ttl)
   (schedule-save)
-  (respond {:status "OK" :_corr (get msg :_corr)}))
+  (respond tlv/WORKER_MANAGER tlv/OP_ELEMENT_ADD {:status "OK" :_corr (get msg :_corr)}))
 
 (defn handle-element-del [msg]
   (def set-name (get msg :set))
@@ -80,7 +59,7 @@
   (def session (or (get msg :session) "unknown"))
   (store/element-del set-name element :caller caller :session session)
   (schedule-save)
-  (respond {:status "OK" :_corr (get msg :_corr)}))
+  (respond tlv/WORKER_MANAGER tlv/OP_ELEMENT_DEL {:status "OK" :_corr (get msg :_corr)}))
 
 (defn handle-set-flush [msg]
   (def set-name (get msg :set))
@@ -88,38 +67,38 @@
   (def session (or (get msg :session) "unknown"))
   (store/set-flush set-name :caller caller :session session)
   (schedule-save)
-  (respond {:status "OK" :_corr (get msg :_corr)}))
+  (respond tlv/WORKER_MANAGER tlv/OP_SET_FLUSH {:status "OK" :_corr (get msg :_corr)}))
 
 (defn handle-query [msg]
   (def query-type (get msg :query))
   (case query-type
     "element"
-    (respond {:status "OK"
-              :data {:matches (store/query-element (get msg :element))}
-              :_corr (get msg :_corr)})
+    (respond tlv/WORKER_MANAGER tlv/OP_QUERY {:status "OK"
+                                              :data {:matches (store/query-element (get msg :element))}
+                                              :_corr (get msg :_corr)})
 
     "set"
-    (respond {:status "OK"
-              :data {:elements (store/query-set (get msg :set))}
-              :_corr (get msg :_corr)})
+    (respond tlv/WORKER_MANAGER tlv/OP_QUERY {:status "OK"
+                                              :data {:elements (store/query-set (get msg :set))}
+                                              :_corr (get msg :_corr)})
 
     "audit"
-    (respond {:status "OK"
-              :data {:entries (store/query-audit
-                               :set (get msg :set)
-                               :element (get msg :element)
-                               :caller (get msg :caller)
-                               :limit (or (get msg :limit) 100))}
-              :_corr (get msg :_corr)})
+    (respond tlv/WORKER_MANAGER tlv/OP_QUERY {:status "OK"
+                                              :data {:entries (store/query-audit
+                                                               :set (get msg :set)
+                                                               :element (get msg :element)
+                                                               :caller (get msg :caller)
+                                                               :limit (or (get msg :limit) 100))}
+                                              :_corr (get msg :_corr)})
 
-    (respond {:status "ERROR"
-              :reason (string "unknown query: " query-type)
-              :_corr (get msg :_corr)})))
+    (respond tlv/WORKER_MANAGER tlv/OP_QUERY {:status "ERROR"
+                                              :reason (string "unknown query: " query-type)
+                                              :_corr (get msg :_corr)})))
 
 (defn handle-get-restorable [msg]
-  (respond {:status "OK"
-            :data {:elements (store/get-restorable-elements)}
-            :_corr (get msg :_corr)}))
+  (respond tlv/WORKER_MANAGER tlv/OP_GET_RESTORABLE {:status "OK"
+                                                     :data {:elements (store/get-restorable-elements)}
+                                                     :_corr (get msg :_corr)}))
 
 # --------------------------------------------------------------------------- #
 # Main loop
@@ -142,22 +121,23 @@
 
   # Read commands from stdin
   (forever
-    (def msg (pipe-recv stdin))
+    (def header (tlv/read-header stdin))
+    (unless header (break))
+    (def msg (tlv/read-payload stdin header))
     (unless msg (break))
 
-    (def command (get msg :command))
-    (case command
-      "ELEMENT_ADD"     (handle-element-add msg)
-      "ELEMENT_DEL"     (handle-element-del msg)
-      "SET_FLUSH"       (handle-set-flush msg)
-      "QUERY"           (handle-query msg)
-      "GET_RESTORABLE"  (handle-get-restorable msg)
-      "SHUTDOWN"
+    (case (header :opcode)
+      tlv/OP_ELEMENT_ADD     (handle-element-add msg)
+      tlv/OP_ELEMENT_DEL     (handle-element-del msg)
+      tlv/OP_SET_FLUSH       (handle-set-flush msg)
+      tlv/OP_QUERY           (handle-query msg)
+      tlv/OP_GET_RESTORABLE  (handle-get-restorable msg)
+      tlv/OP_SHUTDOWN
       (do
         (when store-path (store/save-state store-path))
         (eprintf "[db-worker] shutdown (state saved)")
         (break))
-      (respond {:status "ERROR" :reason (string "unknown: " command)
-                :_corr (get msg :_corr)})))
+      (respond tlv/WORKER_MANAGER (header :opcode) {:status "ERROR" :reason (string "unknown opcode: " (header :opcode))
+                                                    :_corr (get msg :_corr)})))
 
   (eprintf "[db-worker] exiting"))

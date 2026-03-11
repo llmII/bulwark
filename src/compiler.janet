@@ -520,12 +520,30 @@
       (each [k v] (pairs unit-params)
         (put unit-vars (string k) (string v))))
 
-    # Load unit-level config.jdn (user overrides for the whole unit)
     (def unit-config-path (string unit-dir "/config.jdn"))
     (def unit-user-config
       (if (os/stat unit-config-path)
         (read-jdn unit-config-path)
         @{}))
+
+    # Compile @defaults/ hierarchy based on entity type
+    (when-let [entity-type (get unit-config :type)]
+      (var current-path (string template-dir "/@defaults"))
+      (each part (string/split "/" entity-type)
+        (set current-path (string current-path "/" part))
+        (def rules-path (string current-path "/rules.jdn"))
+        (when (os/stat rules-path)
+          (def rules-data (read-jdn rules-path))
+          (def def-config-path (string current-path "/config.jdn"))
+          (def def-user-config (if (os/stat def-config-path) (read-jdn def-config-path) @{}))
+          (def merged-config (table/clone unit-user-config))
+          (merge-into merged-config def-user-config)
+          (def def-vars (resolve-service-params (get rules-data :params) merged-config unit-vars unit-name (string "@defaults/" part)))
+          (when-let [vars-field (get rules-data :vars)] (merge-into def-vars (parse-var-declarations vars-field)))
+          (def def-compiled (compile-service-rules rules-data backend def-vars unit-name (string "@defaults/" part)))
+          (each dir directions
+            (array/concat (get-in compiled [dir :tags]) (get-in def-compiled [dir :tags]))
+            (array/concat (get-in compiled [dir :policy]) (get-in def-compiled [dir :policy]))))))
 
     (def services-dir (string unit-dir "/services"))
     (when (os/stat services-dir)

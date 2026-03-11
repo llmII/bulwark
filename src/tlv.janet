@@ -15,6 +15,7 @@
 # Worker IDs
 # --------------------------------------------------------------------------- #
 
+(def WORKER_MANAGER 0x0000)   # supervisor/master process
 (def WORKER_FW 0x0001)      # fw-worker: kernel mutations
 (def WORKER_DB 0x0002)      # db-worker: store/audit writes
 (def WORKER_BROADCAST 0xFFFF) # all workers

@@ -8,36 +8,15 @@
 ### In V2, this will use C-FFI netlink bindings instead of shelling out.
 
 (import ./nft)
+(import ./tlv)
 
 # --------------------------------------------------------------------------- #
-# Pipe IPC helpers (same format as supervisor.janet)
+# Pipe IPC helpers
 # --------------------------------------------------------------------------- #
 
-(defn pipe-send [pipe msg]
-  (def payload (string/format "%j" msg))
-  (def len (length payload))
-  (def header (buffer/new 4))
-  (buffer/push-byte header (band (brshift len 24) 0xFF))
-  (buffer/push-byte header (band (brshift len 16) 0xFF))
-  (buffer/push-byte header (band (brshift len 8) 0xFF))
-  (buffer/push-byte header (band len 0xFF))
-  (ev/write pipe header)
-  (ev/write pipe payload))
-
-(defn pipe-recv [pipe]
-  (def header (ev/read pipe 4))
-  (when (or (nil? header) (< (length header) 4)) (break nil))
-  (def len (bor (blshift (get header 0) 24)
-                (blshift (get header 1) 16)
-                (blshift (get header 2) 8)
-                (get header 3)))
-  (when (or (<= len 0) (> len 4194304)) (break nil))
-  (def payload (ev/read pipe len))
-  (when (or (nil? payload) (< (length payload) len)) (break nil))
-  (parse payload))
-
-(defn respond [msg]
-  (pipe-send stdout msg))
+(defn respond [target opcode msg]
+  (def encoded (tlv/encode-message target opcode msg))
+  (ev/write stdout encoded))
 
 # --------------------------------------------------------------------------- #
 # Test mode: write to files instead of kernel
@@ -60,62 +39,84 @@
 (defn handle-apply [msg]
   (def ruleset (get msg :ruleset))
   (unless ruleset
-    (respond {:status "ERROR" :reason "missing :ruleset" :_corr (get msg :_corr)})
+    (respond tlv/WORKER_MANAGER tlv/OP_APPLY {:status "ERROR" :reason "missing :ruleset" :_corr (get msg :_corr)})
     (break))
   (def result
     (if test-mode
       (test-apply ruleset)
       (nft/apply-ruleset ruleset)))
   (if (result :err)
-    (respond {:status "ERROR" :reason (result :err) :_corr (get msg :_corr)})
-    (respond {:status "OK" :data {:applied true :hash (result :ok)}
-              :_corr (get msg :_corr)})))
+    (respond tlv/WORKER_MANAGER tlv/OP_APPLY {:status "ERROR" :reason (result :err) :_corr (get msg :_corr)})
+    (respond tlv/WORKER_MANAGER tlv/OP_APPLY {:status "OK" :data {:applied true :hash (result :ok)}
+                                              :_corr (get msg :_corr)})))
 
 (defn handle-set-add [msg]
   (def table (or (get msg :table) "inet filter"))
   (def set-name (get msg :set))
   (def elements (get msg :elements))
   (def ttl (get msg :ttl))
+  (def caller (or (get msg :caller) "unknown"))
+  (def session (or (get msg :session) "unknown"))
   (if test-mode
-    (respond {:status "OK" :data {:added (length elements)} :_corr (get msg :_corr)})
+    (do
+      (each elem elements
+        (respond tlv/WORKER_DB tlv/OP_ELEMENT_ADD {:set set-name :element elem :ttl ttl :caller caller :session session}))
+      (respond tlv/WORKER_MANAGER tlv/OP_SET_ADD {:status "OK" :data {:added (length elements)} :_corr (get msg :_corr)}))
     (do
       (def result (nft/set-add table set-name elements ttl))
       (if (result :err)
-        (respond {:status "ERROR" :reason (result :err) :_corr (get msg :_corr)})
-        (respond {:status "OK" :data {:added (length elements)}
-                  :_corr (get msg :_corr)})))))
+        (respond tlv/WORKER_MANAGER tlv/OP_SET_ADD {:status "ERROR" :reason (result :err) :_corr (get msg :_corr)})
+        (do
+          (each elem elements
+            (respond tlv/WORKER_DB tlv/OP_ELEMENT_ADD {:set set-name :element elem :ttl ttl :caller caller :session session}))
+          (respond tlv/WORKER_MANAGER tlv/OP_SET_ADD {:status "OK" :data {:added (length elements)}
+                                                      :_corr (get msg :_corr)}))))))
 
 (defn handle-set-del [msg]
   (def table (or (get msg :table) "inet filter"))
   (def set-name (get msg :set))
   (def elements (get msg :elements))
+  (def caller (or (get msg :caller) "unknown"))
+  (def session (or (get msg :session) "unknown"))
   (if test-mode
-    (respond {:status "OK" :data {:removed (length elements)} :_corr (get msg :_corr)})
+    (do
+      (each elem elements
+        (respond tlv/WORKER_DB tlv/OP_ELEMENT_DEL {:set set-name :element elem :caller caller :session session}))
+      (respond tlv/WORKER_MANAGER tlv/OP_SET_DEL {:status "OK" :data {:removed (length elements)} :_corr (get msg :_corr)}))
     (do
       (def result (nft/set-del table set-name elements))
       (if (result :err)
-        (respond {:status "ERROR" :reason (result :err) :_corr (get msg :_corr)})
-        (respond {:status "OK" :data {:removed (length elements)}
-                  :_corr (get msg :_corr)})))))
+        (respond tlv/WORKER_MANAGER tlv/OP_SET_DEL {:status "ERROR" :reason (result :err) :_corr (get msg :_corr)})
+        (do
+          (each elem elements
+            (respond tlv/WORKER_DB tlv/OP_ELEMENT_DEL {:set set-name :element elem :caller caller :session session}))
+          (respond tlv/WORKER_MANAGER tlv/OP_SET_DEL {:status "OK" :data {:removed (length elements)}
+                                                      :_corr (get msg :_corr)}))))))
 
 (defn handle-set-flush [msg]
   (def table (or (get msg :table) "inet filter"))
   (def set-name (get msg :set))
+  (def caller (or (get msg :caller) "unknown"))
+  (def session (or (get msg :session) "unknown"))
   (if test-mode
-    (respond {:status "OK" :data {:flushed set-name} :_corr (get msg :_corr)})
+    (do
+      (respond tlv/WORKER_DB tlv/OP_SET_FLUSH {:set set-name :caller caller :session session})
+      (respond tlv/WORKER_MANAGER tlv/OP_SET_FLUSH {:status "OK" :data {:flushed set-name} :_corr (get msg :_corr)}))
     (do
       (def result (nft/set-flush table set-name))
       (if (result :err)
-        (respond {:status "ERROR" :reason (result :err) :_corr (get msg :_corr)})
-        (respond {:status "OK" :data {:flushed set-name}
-                  :_corr (get msg :_corr)})))))
+        (respond tlv/WORKER_MANAGER tlv/OP_SET_FLUSH {:status "ERROR" :reason (result :err) :_corr (get msg :_corr)})
+        (do
+          (respond tlv/WORKER_DB tlv/OP_SET_FLUSH {:set set-name :caller caller :session session})
+          (respond tlv/WORKER_MANAGER tlv/OP_SET_FLUSH {:status "OK" :data {:flushed set-name}
+                                                        :_corr (get msg :_corr)}))))))
 
 (defn handle-dump [msg]
   (if test-mode
-    (respond {:status "OK" :data {:ruleset "# test mode"} :_corr (get msg :_corr)})
+    (respond tlv/WORKER_MANAGER tlv/OP_DUMP {:status "OK" :data {:ruleset "# test mode"} :_corr (get msg :_corr)})
     (do
       (def rs (nft/dump-ruleset))
-      (respond {:status "OK" :data {:ruleset rs} :_corr (get msg :_corr)}))))
+      (respond tlv/WORKER_MANAGER tlv/OP_DUMP {:status "OK" :data {:ruleset rs} :_corr (get msg :_corr)}))))
 
 # --------------------------------------------------------------------------- #
 # Main loop
@@ -132,18 +133,19 @@
 
   # Read commands from stdin forever
   (forever
-    (def msg (pipe-recv stdin))
-    (unless msg (break))  # EOF = master died or shutdown
+    (def header (tlv/read-header stdin))
+    (unless header (break))  # EOF = master died or shutdown
+    (def msg (tlv/read-payload stdin header))
+    (unless msg (break))
 
-    (def command (get msg :command))
-    (case command
-      "APPLY"     (handle-apply msg)
-      "SET_ADD"   (handle-set-add msg)
-      "SET_DEL"   (handle-set-del msg)
-      "SET_FLUSH" (handle-set-flush msg)
-      "DUMP"      (handle-dump msg)
-      "SHUTDOWN"  (do (eprintf "[fw-worker] shutdown") (break))
-      (respond {:status "ERROR" :reason (string "unknown: " command)
-                :_corr (get msg :_corr)})))
+    (case (header :opcode)
+      tlv/OP_APPLY     (handle-apply msg)
+      tlv/OP_SET_ADD   (handle-set-add msg)
+      tlv/OP_SET_DEL   (handle-set-del msg)
+      tlv/OP_SET_FLUSH (handle-set-flush msg)
+      tlv/OP_DUMP      (handle-dump msg)
+      tlv/OP_SHUTDOWN  (do (eprintf "[fw-worker] shutdown") (break))
+      (respond tlv/WORKER_MANAGER (header :opcode) {:status "ERROR" :reason (string "unknown opcode: " (header :opcode))
+                                                    :_corr (get msg :_corr)})))
 
   (eprintf "[fw-worker] exiting"))
