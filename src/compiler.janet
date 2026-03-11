@@ -132,6 +132,30 @@
                        m " in: " rule-str))))))
 
 # --------------------------------------------------------------------------- #
+# Bogon / martian networks (RFC 5735 / RFC 6890)
+# --------------------------------------------------------------------------- #
+
+(def bogon-networks
+  "Well-known bogon/martian networks that should never appear on the wire."
+  ["0.0.0.0/8"         # This network
+   "10.0.0.0/8"        # RFC 1918
+   "100.64.0.0/10"     # Shared address space (CGN)
+   "127.0.0.0/8"       # Loopback
+   "169.254.0.0/16"    # Link-local
+   "172.16.0.0/12"     # RFC 1918
+   "192.0.0.0/24"      # IETF protocol assignments
+   "192.0.2.0/24"      # TEST-NET-1
+   "192.168.0.0/16"    # RFC 1918
+   "198.18.0.0/15"     # Benchmarking
+   "198.51.100.0/24"   # TEST-NET-2
+   "203.0.113.0/24"    # TEST-NET-3
+   "224.0.0.0/4"       # Multicast
+   "240.0.0.0/4"       # Reserved
+   "255.255.255.255/32"]) # Limited broadcast
+
+(def bogon-set-emitted @{:done false})
+
+# --------------------------------------------------------------------------- #
 # Negation: compiler-resolved exclusion sets
 # --------------------------------------------------------------------------- #
 
@@ -209,6 +233,25 @@
               (def neg-set (get-negation-set-name target-mark))
               (buffer/push-string buf (string "ip saddr != @" neg-set))))
 
+          "bogon"
+          # %bogon — emit reference to compiler-managed bogon set
+          (do
+            (put bogon-set-emitted :done true)
+            (buffer/push-string buf "ip saddr @_bogon_nets"))
+
+          "antispoof"
+          # %antispoof <interface> — BCP38 anti-spoofing on specified iface
+          (if (not (empty? args))
+            (buffer/push-string buf
+              (string "iifname " (string/trim args)
+                      " fib saddr . iif oif missing"))
+            (buffer/push-string buf "fib saddr . iif oif missing"))
+
+          "route"
+          # %route name — set routing fwmark for policy routing
+          (let [mark-val (math/abs (hash (string "route:" args)))]
+            (buffer/push-string buf (string "meta mark set 0x" (string/format "%x" mark-val))))
+
           "counter"
           (buffer/push-string buf "counter")
 
@@ -235,7 +278,8 @@
 # --------------------------------------------------------------------------- #
 
 (defn expand-policy-rule
-  "Expand a %match policy rule. Returns nft rule string with implicit counter/log/comment."
+  "Expand a %match policy rule. Returns nft rule string with implicit counter/log/comment.
+   Also supports %route in policy for routing verdicts."
   [rule-str unit service]
   (def tokens (parse-macros rule-str))
   (var match-name nil)
@@ -598,6 +642,17 @@
   (buffer/push-string out "# Do not edit manually\n\n")
   (buffer/push-string out "flush ruleset\n\n")
   (buffer/push-string out "table inet filter {\n\n")
+
+  # Emit bogon set if any rule used %bogon
+  (when (bogon-set-emitted :done)
+    (buffer/push-string out "  set _bogon_nets {\n")
+    (buffer/push-string out "    type ipv4_addr\n")
+    (buffer/push-string out "    flags interval\n")
+    (buffer/push-string out "    comment \"RFC 5735/6890 martian networks\"\n")
+    (buffer/push-string out (string "    elements = { "
+                                    (string/join bogon-networks ", ")
+                                    " }\n"))
+    (buffer/push-string out "  }\n\n"))
 
   # Emit negation exclusion sets
   (each set-def (emit-negation-sets)
