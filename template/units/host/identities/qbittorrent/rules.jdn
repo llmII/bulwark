@@ -1,0 +1,7 @@
+# qbittorrent outbound rules (meta skuid auto-injected by compiler)
+{:params {:allowed_ports {:type "inet_service" :required true
+                          :comment "Ports qbittorrent is allowed to connect to"}}
+ :doc "Allow qBittorrent outbound to configured ports only"
+ :output
+  {:tags {:nft "tcp dport $allowed_ports ct state new %mark qbt_outbound"}
+   :policy "%match qbt_outbound accept"}}

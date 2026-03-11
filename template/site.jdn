@@ -1,0 +1,9 @@
+# Site configuration
+# Params defined here are available as $name in all rules
+{:backend :nft
+ :log-level :info
+ :log-rate-limit "5/minute burst 10"
+ :rollback-timeout 120
+ :params {:host_ip "10.127.0.4"
+          :local_net "10.127.0.0/24"
+          :vm_net "10.127.0.0/24"}}

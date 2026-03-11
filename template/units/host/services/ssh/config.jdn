@@ -1,0 +1,2 @@
+# SSH service config — user fills in what's specific to this service
+{:allowed_sources "$local_net"}

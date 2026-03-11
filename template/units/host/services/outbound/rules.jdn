@@ -1,0 +1,10 @@
+# Host baseline outbound
+# Uses site-level $host_ip as source
+{:params {:allowed_ports_tcp {:type "inet_service" :required true
+                              :comment "TCP ports allowed outbound"}
+          :allowed_ports_udp {:type "inet_service" :required true
+                              :comment "UDP ports allowed outbound"}}
+ :output
+  {:tags {:nft ["ip saddr $host_ip tcp dport $allowed_ports_tcp ct state new %mark host_outbound"
+                "ip saddr $host_ip udp dport $allowed_ports_udp ct state new %mark host_outbound"]}
+   :policy "%match host_outbound accept"}}

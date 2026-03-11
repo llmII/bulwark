@@ -1,0 +1,5 @@
+# qbittorrent identity: UID-scoped outbound rules
+# Compiler auto-injects "meta skuid qbittorrent" on every tag rule
+{:uid "qbittorrent"
+ :negatable true
+ :doc "qBittorrent torrent client — outbound only, UID-scoped"}

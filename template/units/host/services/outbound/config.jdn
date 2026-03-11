@@ -1,0 +1,2 @@
+{:allowed_ports_tcp "{ 22, 80, 443, 853, 9090 }"
+ :allowed_ports_udp "{ 53, 123 }"}

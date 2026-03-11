@@ -1,0 +1,5 @@
+archives/
+build/
+*.o
+*.so
+*.dylib

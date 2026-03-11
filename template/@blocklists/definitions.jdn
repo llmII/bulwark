@@ -1,0 +1,8 @@
+# Blocklist definitions
+{:pre-filter
+   {:@sshguard {:type "ipv4_addr"
+                :flags ["dynamic" "timeout"]
+                :comment "sshguard / fail2ban auto-populated"}
+    :@kill_list {:type "ipv4_addr"
+                 :comment "manual admin blocklist"}}
+ :post-policy {}}

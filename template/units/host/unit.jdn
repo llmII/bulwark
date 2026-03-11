@@ -1,0 +1,4 @@
+# Host unit
+{:type "machine"
+ :subtype "host"
+ :interfaces {:ext "$ext"}}

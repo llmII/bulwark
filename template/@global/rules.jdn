@@ -1,0 +1,9 @@
+# Global rules: minimal cross-cutting grants
+# These are truly universal — services needing loopback should declare it
+# via their own params
+{:input
+  {:tags {:nft "ip protocol icmp icmp type echo-request %mark _icmp_echo"}
+   :policy "%match _icmp_echo accept"}
+ :output
+  {:tags {:nft "ip protocol icmp icmp type echo-reply %mark _icmp_reply"}
+   :policy "%match _icmp_reply accept"}}

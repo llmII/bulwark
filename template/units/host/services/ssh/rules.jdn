@@ -1,0 +1,9 @@
+# SSH service
+# Uses site-level $host_ip. Service-specific: allowed_sources, listen_port
+{:params {:listen_port {:type "inet_service" :default 22
+                        :comment "SSH port"}
+          :allowed_sources {:type "ipv4_addr" :required true
+                            :comment "Source IPs/subnets allowed to SSH in"}}
+ :input
+  {:tags {:nft "ip saddr $allowed_sources ip daddr $host_ip tcp dport $listen_port ct state new %mark host_ssh"}
+   :policy "%match host_ssh accept"}}
